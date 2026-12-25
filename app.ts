@@ -157,7 +157,7 @@ function renewDays(flags: { [name: string]: string[] }): number {
 async function show(code: DeviceCode, flags: { [name: string]: string[] }, device: Device) {
   const token = encode(code);
   if (flags['--json']) {
-    console.log(JSON.stringify({ device, code: token }));
+    console.log(JSON.stringify({ device, code: token, ...(code.phrase ? { phrase: code.phrase } : {}) }));
     return;
   }
   console.log(`${device.name} (${device.kind})  node ${device.node_key}`);
@@ -171,6 +171,11 @@ async function show(code: DeviceCode, flags: { [name: string]: string[] }, devic
     ? 'Device code. It holds this device\'s private key and is shown once:'
     : 'Device code for the added databases (no key in it):');
   console.log(token);
+  if (code.phrase) {
+    console.log('');
+    console.log('The same key as 24 words, for a device that takes words only (no databases in them):');
+    console.log(code.phrase);
+  }
 }
 
 async function main() {
@@ -216,7 +221,7 @@ async function main() {
       database: home,
       mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision, record: next as never }],
     });
-    await show({ v: 1, name: device.name, kind: device.kind, databases: links }, flags, next);
+    await show({ v: 1, name: device.name, kind: device.kind, node_key: device.node_key, databases: links }, flags, next);
     return;
   }
 

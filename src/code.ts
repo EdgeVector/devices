@@ -18,6 +18,8 @@ export interface DeviceCode {
   kind: string;
   /** The node's 24-word recovery phrase. Absent on a code that only adds databases. */
   phrase?: string;
+  /** On a code with no phrase: the node the links are for. */
+  node_key?: string;
   databases: CodeDatabase[];
 }
 
