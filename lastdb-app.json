@@ -1,0 +1,91 @@
+{
+  "app_id": "devices",
+  "version": "0.1.0",
+  "app_api_version": 6,
+  "audience": "public",
+  "metadata": {
+    "display_name": "Devices",
+    "description": "The owner's devices and what each may use: makes a device's node key, grants it databases, and hands it over as one code."
+  },
+  "dependencies": {},
+  "access": {
+    "read": [
+      "devices/Device"
+    ],
+    "write": [
+      "devices/Device"
+    ],
+    "extensions": [
+      "databases"
+    ]
+  },
+  "schemas": [
+    {
+      "name": "Device",
+      "purpose_statement": "One device of the owner: its node key and the databases it was granted.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        }
+      },
+      "fields": {
+        "node_key": {
+          "type": "string",
+          "description": "Public node key of the device, 64 lowercase hex characters."
+        },
+        "name": {
+          "type": "string",
+          "description": "Name the owner gave the device."
+        },
+        "kind": {
+          "type": "string",
+          "description": "What the device is: browser or ios."
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "description": "When the entry was made, in milliseconds since the epoch."
+        },
+        "grants": {
+          "type": {
+            "array": {
+              "object": {
+                "database": "string",
+                "database_name": "string",
+                "role": "string",
+                "renew_until_ms": "integer"
+              }
+            }
+          },
+          "description": "The databases granted to the device."
+        }
+      }
+    }
+  ],
+  "install": {
+    "prepare": [
+      {
+        "argv": [
+          "bun",
+          "install",
+          "--frozen-lockfile"
+        ],
+        "timeout_ms": 300000
+      }
+    ],
+    "links": [
+      {
+        "source": "bin/devices",
+        "command": "devices"
+      }
+    ],
+    "probe": [
+      {
+        "argv": [
+          "./bin/devices",
+          "--version"
+        ],
+        "timeout_ms": 10000
+      }
+    ]
+  }
+}
