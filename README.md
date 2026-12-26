@@ -27,6 +27,9 @@ devices remove "Chrome on the Mac"
 - **Access is a renewing grant.** A grant runs for one period (24 hours by default on the
   node) and the owner's node renews it until `--renew-days` (30) has passed. The main node
   has to be running from time to time for that.
+- **A command refuses an option it does not know.** A mistyped `--database` on
+  `devices remove` stops with an error and changes nothing. Repeat `--database` to remove
+  several databases; without it, `remove` takes the whole device off the list.
 - **Removing stops renewal.** The device stops syncing when the current period ends. What
   it already downloaded stays readable on it.
 - **One QR code holds about two databases.** Past that, use the text.

@@ -21,7 +21,7 @@ const USAGE = `Usage:
   ${APP} grant <name> --database <name-or-id>[:read|write] ... [--renew-days 30]
   ${APP} list
   ${APP} show <name>
-  ${APP} remove <name> [--database <name-or-id>]
+  ${APP} remove <name> [--database <name-or-id>] ...
   ${APP} --version
 
 Options:
@@ -48,19 +48,42 @@ interface Device {
 
 class Refusal extends Error {}
 
-function parse(argv: string[]) {
+/* What each command takes: how many names, and its flags. A flag either stands alone
+   (`switch`), takes one value (`one`), or may be repeated (`many`). */
+type FlagKind = 'switch' | 'one' | 'many';
+const COMMANDS: { [command: string]: { names: number; flags: { [flag: string]: FlagKind } } } = {
+  add: { names: 0, flags: { '--kind': 'one', '--name': 'one', '--database': 'many', '--renew-days': 'one', '--json': 'switch', '--no-qr': 'switch' } },
+  grant: { names: 1, flags: { '--database': 'many', '--renew-days': 'one', '--json': 'switch', '--no-qr': 'switch' } },
+  list: { names: 0, flags: { '--json': 'switch' } },
+  show: { names: 1, flags: { '--json': 'switch' } },
+  remove: { names: 1, flags: { '--database': 'many', '--json': 'switch' } },
+};
+
+/* Refuses anything the command does not take. A flag that was ignored could turn a narrow
+   request into a wide one: `remove X --databse Y` must not remove the whole device. */
+function parse(command: string, argv: string[]) {
+  const takes = COMMANDS[command];
   const flags: { [name: string]: string[] } = {};
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--json' || arg === '--no-qr') flags[arg] = ['true'];
-    else if (arg.startsWith('--')) {
-      const value = argv[i + 1];
-      if (value === undefined) throw new Refusal(`${arg} needs a value`);
-      (flags[arg] ||= []).push(value);
-      i += 1;
-    } else rest.push(arg);
+    if (!arg.startsWith('-')) {
+      rest.push(arg);
+      continue;
+    }
+    const kind = Object.hasOwn(takes.flags, arg) ? takes.flags[arg] : undefined;
+    if (!kind) throw new Refusal(`${APP} ${command} has no option ${arg}; it takes ${Object.keys(takes.flags).join(', ')}`);
+    if (kind !== 'many' && flags[arg]) throw new Refusal(`${arg} is given twice`);
+    if (kind === 'switch') {
+      flags[arg] = ['true'];
+      continue;
+    }
+    const value = argv[i + 1];
+    if (!value || value.startsWith('--')) throw new Refusal(`${arg} needs a value`);
+    (flags[arg] ||= []).push(value);
+    i += 1;
   }
+  if (rest.length > takes.names) throw new Refusal(`${APP} ${command} does not take "${rest[takes.names]}"; put a name with spaces in quotes`);
   return { flags, rest };
 }
 
@@ -188,7 +211,12 @@ async function main() {
     console.log(USAGE);
     return;
   }
-  const { flags, rest } = parse(tail);
+  if (!Object.hasOwn(COMMANDS, command)) throw new Refusal(USAGE);
+  if (tail.includes('--help') || tail.includes('-h')) {
+    console.log(USAGE);
+    return;
+  }
+  const { flags, rest } = parse(command, tail);
   const db = connect();
   const home = await store(db);
 
@@ -261,11 +289,12 @@ async function main() {
 
   if (command === 'remove') {
     const { device, revision } = await named(db, home, rest[0]);
-    const only = flags['--database']?.[0];
-    const going = only
-      ? device.grants.filter((g) => g.database === only || g.database_name === only)
-      : device.grants;
-    if (only && going.length === 0) throw new Refusal(`${device.name} has no grant on ${only}`);
+    const only = flags['--database'];
+    const on = (which: string) => (g: Grant) => g.database === which || g.database_name === which;
+    for (const which of only ?? []) {
+      if (!device.grants.some(on(which))) throw new Refusal(`${device.name} has no grant on ${which}`);
+    }
+    const going = only ? device.grants.filter((g) => only.some((which) => on(which)(g))) : device.grants;
     for (const grant of going) {
       await db.databasesRemoveMemberAction({ action: 'remove_member', database: grant.database, grantee: device.node_key });
     }
@@ -282,10 +311,7 @@ async function main() {
       console.log(`${device.name}: renewal stopped on ${names.join(', ') || 'nothing'}.`);
       console.log('Access ends when the current grant period runs out. What the device already downloaded stays on it.');
     }
-    return;
   }
-
-  throw new Refusal(USAGE);
 }
 
 try {
