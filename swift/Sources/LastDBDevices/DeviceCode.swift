@@ -68,6 +68,15 @@ public struct DeviceCode: Sendable, CustomStringConvertible, CustomDebugStringCo
         databases = body.databases.map { Database(name: $0.name, role: $0.role, link: $0.link) }
     }
 
+    /// A code for one database, from a host that hands over the key and the share link in a
+    /// form of its own.
+    public init(name: String, seed: Data, database: String?, role: String = "write", link: String) throws {
+        guard seed.count == 32, link.hasPrefix("lastdb-read-v") else { throw Problem.damaged }
+        self.name = name
+        self.seed = seed
+        databases = [Database(name: database, role: role, link: link)]
+    }
+
     private static func bytes(base64url text: String) -> Data? {
         var padded = text
             .replacingOccurrences(of: "-", with: "+")
