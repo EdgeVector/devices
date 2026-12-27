@@ -125,3 +125,5 @@ lastdb dev exec owner -- lastdb db create sample
 lastdb dev exec --as-app devices owner -- ./bin/devices add --kind browser --name sample-device --database sample
 lastdb dev down
 ```
+
+`scripts/sync-check.sh` checks the Swift library on a Mac with LastDB, Bun and Xcode. It connects two phones to a Mac with the library alone. After each step, the Mac and both phones must hold exactly the same records: new, changed and deleted ones, writes at the same time, a phone that was closed, and a phone that wrote without a network. CI runs it on every change.
