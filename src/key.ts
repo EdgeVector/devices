@@ -22,12 +22,12 @@ export function phrase(seed: Uint8Array): string {
   return entropyToMnemonic(seed, wordlist);
 }
 
-/* A new key for one device. The seed stays in memory: the caller shows the phrase once
+/* A new key for one device. The seed stays in memory: the caller shows it once, as words or as base64url,
    and stores only the public node key. */
-export function mint(): { phrase: string; nodeKey: string } {
+export function mint(): { phrase: string; seed: string; nodeKey: string } {
   const seed = randomBytes(32);
   try {
-    return { phrase: phrase(seed), nodeKey: nodeKey(seed) };
+    return { phrase: phrase(seed), seed: seed.toString('base64url'), nodeKey: nodeKey(seed) };
   } finally {
     seed.fill(0);
   }

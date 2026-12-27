@@ -15,9 +15,16 @@ const STORE = 'devices';
 const KINDS = ['browser', 'ios'];
 const ROLES = ['read', 'write'];
 const DAY = 86_400_000;
+const MINUTE = 60_000;
+/* The longest trial of a code. An unconfirmed entry older than this has no access left. */
+const MAX_TRIAL_MINUTES = 60;
+/* A trial is not confirmed in its last seconds: a renewal signed after its end would be a
+   new grant for a code nobody used in time. */
+const TRIAL_MARGIN = 10_000;
 
 const USAGE = `Usage:
-  ${APP} add --kind <${KINDS.join('|')}> --name <name> --database <name-or-id>[:read|write] ... [--renew-days 30]
+  ${APP} add --kind <${KINDS.join('|')}> --name <name> --database <name-or-id>[:read|write] ... [--renew-days 30 | --trial-minutes <1-${MAX_TRIAL_MINUTES}>] [--next-name]
+  ${APP} confirm <name-or-node-key> [--renew-days 30]
   ${APP} grant <name> --database <name-or-id>[:read|write] ... [--renew-days 30]
   ${APP} list
   ${APP} show <name>
@@ -27,6 +34,9 @@ const USAGE = `Usage:
 Options:
   --json     Print JSON
   --no-qr    Print the device code as text only
+  --trial-minutes  Give access for this long only. "confirm" then keeps it renewed; without
+             it the access ends by itself and the entry leaves the list
+  --next-name  When the name is taken, use "<name> 2" and so on
 
 A database is granted "write" unless ":read" follows its name.
 The device code from "add" holds the device's private key. Treat it like a password.`;
@@ -35,6 +45,7 @@ interface Grant {
   database: string;
   database_name: string;
   role: string;
+  /** Until when this node renews the grant. 0 while the device is on trial. */
   renew_until_ms: number;
 }
 
@@ -52,7 +63,8 @@ class Refusal extends Error {}
    (`switch`), takes one value (`one`), or may be repeated (`many`). */
 type FlagKind = 'switch' | 'one' | 'many';
 const COMMANDS: { [command: string]: { names: number; flags: { [flag: string]: FlagKind } } } = {
-  add: { names: 0, flags: { '--kind': 'one', '--name': 'one', '--database': 'many', '--renew-days': 'one', '--json': 'switch', '--no-qr': 'switch' } },
+  add: { names: 0, flags: { '--kind': 'one', '--name': 'one', '--database': 'many', '--renew-days': 'one', '--trial-minutes': 'one', '--next-name': 'switch', '--json': 'switch', '--no-qr': 'switch' } },
+  confirm: { names: 1, flags: { '--renew-days': 'one', '--json': 'switch' } },
   grant: { names: 1, flags: { '--database': 'many', '--renew-days': 'one', '--json': 'switch', '--no-qr': 'switch' } },
   list: { names: 0, flags: { '--json': 'switch' } },
   show: { names: 1, flags: { '--json': 'switch' } },
@@ -134,6 +146,39 @@ async function all(db: Db, home: string): Promise<{ device: Device; revision: st
   return found.sort((a, b) => a.device.created_at_ms - b.device.created_at_ms);
 }
 
+/* On trial: added with --trial-minutes and not confirmed yet. */
+const onTrial = (device: Device) => device.grants.length > 0 && device.grants.every((g) => g.renew_until_ms === 0);
+
+/* Take the entries of codes that nobody used off the list. Their access ended by itself. */
+async function sweep(db: Db, home: string, rows: { device: Device; revision: string }[]) {
+  const old = (device: Device) => onTrial(device) && Date.now() - device.created_at_ms > MAX_TRIAL_MINUTES * MINUTE;
+  const kept: typeof rows = [];
+  for (const row of rows) {
+    if (!old(row.device)) {
+      kept.push(row);
+      continue;
+    }
+    try {
+      await db.write({
+        database: home,
+        mutations: [{ schema: SCHEMA, op: 'delete', key: { hash: row.device.node_key }, revision: row.revision }],
+      });
+    } catch {
+      /* another command changed the entry; the next one looks again */
+    }
+  }
+  return kept;
+}
+
+/* Stop access. A key that holds no grant any more needs nothing. */
+async function take(db: Db, database: string, key: string) {
+  try {
+    await db.databasesRemoveMemberAction({ action: 'remove_member', database, grantee: key });
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'not_found') throw error;
+  }
+}
+
 async function named(db: Db, home: string, name: string | undefined) {
   if (!name) throw new Refusal('name the device');
   const match = (await all(db, home)).find((row) => row.device.name === name || row.device.node_key === name);
@@ -158,12 +203,14 @@ async function wanted(db: Db, specs: string[] | undefined, home: string) {
   });
 }
 
-async function give(db: Db, key: string, targets: { id: string; name: string | null; role: string }[], renewDays: number) {
-  const renew_until_ms = Date.now() + renewDays * DAY;
+async function give(db: Db, key: string, targets: { id: string; name: string | null; role: string }[], term: { renewDays: number } | { trialMinutes: number }) {
+  const trial = 'trialMinutes' in term;
+  const renew_until_ms = trial ? 0 : Date.now() + term.renewDays * DAY;
+  const length = trial ? { period_ms: term.trialMinutes * MINUTE } : { renew_until_ms };
   const grants: Grant[] = [];
   const links: CodeDatabase[] = [];
   for (const target of targets) {
-    await db.databasesGrantAction({ action: 'grant', database: target.id, grantee: key, role: target.role, renew_until_ms });
+    await db.databasesGrantAction({ action: 'grant', database: target.id, grantee: key, role: target.role, ...length });
     const { link } = await db.databasesShareLinkAction({ action: 'share_link', database: target.id });
     grants.push({ database: target.id, database_name: target.name ?? '', role: target.role, renew_until_ms });
     links.push({ name: target.name, role: target.role, link });
@@ -177,10 +224,28 @@ function renewDays(flags: { [name: string]: string[] }): number {
   return days;
 }
 
-async function show(code: DeviceCode, flags: { [name: string]: string[] }, device: Device) {
+function trialMinutes(flags: { [name: string]: string[] }): number | null {
+  const given = flags['--trial-minutes']?.[0];
+  if (given === undefined) return null;
+  if (flags['--renew-days']) throw new Refusal('--trial-minutes and --renew-days do not go together; give --renew-days to confirm');
+  const minutes = Number(given);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_TRIAL_MINUTES) throw new Refusal(`--trial-minutes is a whole number from 1 to ${MAX_TRIAL_MINUTES}`);
+  return minutes;
+}
+
+/* `name`, or with --next-name the first of "name", "name 2", … that is free. */
+function freeName(name: string, taken: Set<string>, next: boolean): string {
+  if (!taken.has(name)) return name;
+  if (!next) throw new Refusal(`a device is already named ${name}`);
+  let n = 2;
+  while (taken.has(`${name} ${n}`)) n += 1;
+  return `${name} ${n}`;
+}
+
+async function show(code: DeviceCode, flags: { [name: string]: string[] }, device: Device, phrase?: string) {
   const token = encode(code);
   if (flags['--json']) {
-    console.log(JSON.stringify({ device, code: token, ...(code.phrase ? { phrase: code.phrase } : {}) }));
+    console.log(JSON.stringify({ device, code: token, ...(phrase ? { phrase } : {}) }));
     return;
   }
   console.log(`${device.name} (${device.kind})  node ${device.node_key}`);
@@ -190,14 +255,14 @@ async function show(code: DeviceCode, flags: { [name: string]: string[] }, devic
     const picture = await qr(token);
     console.log(picture ?? '(too long for a QR code; use the text below)');
   }
-  console.log(code.phrase
+  console.log(phrase
     ? 'Device code. It holds this device\'s private key and is shown once:'
     : 'Device code for the added databases (no key in it):');
   console.log(token);
-  if (code.phrase) {
+  if (phrase) {
     console.log('');
     console.log('The same key as 24 words, for a device that takes words only (no databases in them):');
-    console.log(code.phrase);
+    console.log(phrase);
   }
 }
 
@@ -222,27 +287,70 @@ async function main() {
 
   if (command === 'add') {
     const kind = flags['--kind']?.[0];
-    const name = flags['--name']?.[0];
+    const asked = flags['--name']?.[0];
     if (!kind || !KINDS.includes(kind)) throw new Refusal(`--kind is one of ${KINDS.join(', ')}`);
-    if (!name) throw new Refusal('give the device a --name');
-    if ((await all(db, home)).some((row) => row.device.name === name)) throw new Refusal(`a device is already named ${name}`);
+    if (!asked) throw new Refusal('give the device a --name');
+    const trial = trialMinutes(flags);
+    const term = trial === null ? { renewDays: renewDays(flags) } : { trialMinutes: trial };
+    const rows = await sweep(db, home, await all(db, home));
+    const name = freeName(asked, new Set(rows.map((row) => row.device.name)), !!flags['--next-name']);
     const targets = await wanted(db, flags['--database'], home);
     const key = mint();
-    const { grants, links } = await give(db, key.nodeKey, targets, renewDays(flags));
-    const device: Device = { node_key: key.nodeKey, name, kind, created_at_ms: Date.now(), grants };
+    const created_at_ms = Date.now();
+    let device: Device;
+    let links: CodeDatabase[];
+    try {
+      const given = await give(db, key.nodeKey, targets, term);
+      links = given.links;
+      device = { node_key: key.nodeKey, name, kind, created_at_ms, grants: given.grants };
+      const write = await db.write({
+        database: home,
+        mutations: [{ schema: SCHEMA, op: 'create', key: { hash: device.node_key }, record: device as never }],
+      });
+      if (write.status !== 'applied') throw new Error(`the device list did not take the entry: ${write.status}`);
+    } catch (error) {
+      /* no code was shown, so nothing can use these grants */
+      for (const target of targets) await take(db, target.id, key.nodeKey).catch(() => {});
+      throw error;
+    }
+    /* a phone gets the key itself, which keeps the QR code small enough to scan with ease */
+    const secret = kind === 'ios' ? { seed: key.seed } : { phrase: key.phrase };
+    await show({ v: 1, name, kind, ...secret, databases: links }, flags, device, key.phrase);
+    return;
+  }
+
+  /* The app that asked for the device saw it arrive: what was a trial is renewed from now on. */
+  if (command === 'confirm') {
+    const { device, revision } = await named(db, home, rest[0]);
+    const renew_until_ms = Date.now() + renewDays(flags) * DAY;
+    for (const grant of device.grants) {
+      const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
+      const member = members.find((m) => m.signer === device.node_key);
+      if (!member || member.until_ms - TRIAL_MARGIN <= Date.now()) {
+        throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+      }
+    }
+    /* The list first: a device whose access is renewed must never be off it. When a grant
+       fails after this, the access ends by itself and confirm can run again. */
+    const next: Device = { ...device, grants: device.grants.map((g) => ({ ...g, renew_until_ms })) };
     const write = await db.write({
       database: home,
-      mutations: [{ schema: SCHEMA, op: 'create', key: { hash: device.node_key }, record: device as never }],
+      mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision, record: next as never }],
     });
-    if (write.status !== 'applied') throw new Error(`the device list did not take the entry: ${write.status}`);
-    await show({ v: 1, name, kind, phrase: key.phrase, databases: links }, flags, device);
+    if (write.status !== 'applied') throw new Error(`the device list did not take the change: ${write.status}`);
+    for (const grant of device.grants) {
+      await db.databasesGrantAction({ action: 'grant', database: grant.database, grantee: device.node_key, role: grant.role, renew_until_ms });
+    }
+    if (flags['--json']) console.log(JSON.stringify({ device: next, renew_until_ms }));
+    else console.log(`${device.name} is connected. Its access is renewed until ${new Date(renew_until_ms).toISOString()}.`);
     return;
   }
 
   if (command === 'grant') {
     const { device, revision } = await named(db, home, rest[0]);
+    if (onTrial(device)) throw new Refusal(`${device.name} has not connected yet; confirm it before you add databases`);
     const targets = await wanted(db, flags['--database'], home);
-    const { grants, links } = await give(db, device.node_key, targets, renewDays(flags));
+    const { grants, links } = await give(db, device.node_key, targets, { renewDays: renewDays(flags) });
     const kept = device.grants.filter((old) => !grants.some((fresh) => fresh.database === old.database));
     const next: Device = { ...device, grants: [...kept, ...grants] };
     await db.write({
@@ -254,13 +362,13 @@ async function main() {
   }
 
   if (command === 'list') {
-    const devices = (await all(db, home)).map((row) => row.device);
+    const devices = (await sweep(db, home, await all(db, home))).map((row) => ({ ...row.device, state: onTrial(row.device) ? 'waiting' : 'connected' }));
     if (flags['--json']) console.log(JSON.stringify({ devices }));
     else if (devices.length === 0) console.log('No devices.');
     else {
       for (const device of devices) {
         const what = device.grants.map((g) => `${g.database_name || g.database.slice(0, 8)}:${g.role}`).join(', ') || 'nothing';
-        console.log(`${device.name}  ${device.kind}  ${device.node_key.slice(0, 12)}  ${what}`);
+        console.log(`${device.name}  ${device.kind}  ${device.node_key.slice(0, 12)}  ${what}${device.state === 'waiting' ? '  (waiting for the device)' : ''}`);
       }
     }
     return;
@@ -296,7 +404,7 @@ async function main() {
     }
     const going = only ? device.grants.filter((g) => only.some((which) => on(which)(g))) : device.grants;
     for (const grant of going) {
-      await db.databasesRemoveMemberAction({ action: 'remove_member', database: grant.database, grantee: device.node_key });
+      await take(db, grant.database, device.node_key);
     }
     const key = { hash: device.node_key };
     if (only) {

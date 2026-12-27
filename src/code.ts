@@ -1,6 +1,6 @@
 /* The device code: what a device needs to become its node and open what it was granted.
-   One token, shown as text and as a QR code. It holds the node's recovery phrase, so it
-   is a secret; a code made by `devices grant` carries links only and no phrase. */
+   One token, shown as text and as a QR code. It holds the node's private key, so it
+   is a secret; a code made by `devices grant` carries links only and no key. */
 import QRCode from 'qrcode';
 
 export const PREFIX = 'lastdb-device-v1.';
@@ -16,9 +16,12 @@ export interface DeviceCode {
   v: 1;
   name: string;
   kind: string;
-  /** The node's 24-word recovery phrase. Absent on a code that only adds databases. */
+  /** The node's key as its 24-word recovery phrase, on a code for a browser. */
   phrase?: string;
-  /** On a code with no phrase: the node the links are for. */
+  /** The same key as the 32-byte node seed in base64url, on a code for a phone. A code that
+      only adds databases has neither. */
+  seed?: string;
+  /** On a code with no key: the node the links are for. */
   node_key?: string;
   databases: CodeDatabase[];
 }
