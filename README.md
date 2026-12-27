@@ -11,6 +11,7 @@ code, becomes that node, and opens the databases. You remove access from the mai
 devices add --kind browser --name "Chrome on the Mac" --database parti-pull-street
 devices add --kind ios --name "Phone, LastCorp" --database lastcorp:read
 devices list
+devices confirm "Phone, LastCorp"
 devices show "Chrome on the Mac"
 devices grant "Chrome on the Mac" --database another-database
 devices remove "Chrome on the Mac" --database another-database
@@ -19,8 +20,9 @@ devices remove "Chrome on the Mac"
 
 ## What to know
 
-- **The device code is a secret.** It holds the device's private key (a 24-word LastDB
-  recovery phrase). It is printed once and never stored. The list keeps only the public
+- **The device code is a secret.** It holds the device's private key: 24 words (a LastDB
+  recovery phrase) for a browser, the 32-byte seed for a phone. It is printed once and
+  never stored. The list keeps only the public
   node key. A code from `devices grant` carries share links and no key.
 - **Only the node that created a database can grant it.** `devices add` refuses a
   database this node received from someone else.
@@ -30,6 +32,10 @@ devices remove "Chrome on the Mac"
 - **A command refuses an option it does not know.** A mistyped `--database` on
   `devices remove` stops with an error and changes nothing. Repeat `--database` to remove
   several databases; without it, `remove` takes the whole device off the list.
+- **A code can be a trial.** With `--trial-minutes 10` the access lasts ten minutes and is
+  not renewed. `devices confirm` turns the renewal on; without it the access ends by itself
+  and the entry leaves the list. An app that shows a code uses this, so a code that nobody
+  scanned gives nobody access.
 - **Removing stops renewal.** The device stops syncing when the current period ends. What
   it already downloaded stays readable on it.
 - **One QR code holds about two databases.** Past that, use the text.
@@ -40,11 +46,69 @@ devices remove "Chrome on the Mac"
 
 ```json
 { "v": 1, "name": "Chrome on the Mac", "kind": "browser",
-  "phrase": "<24 words, absent on a grant-only code>",
+  "phrase": "<24 words, on a browser's code>",
+  "seed": "<the same key as 32 bytes in base64url, on a phone's code>",
   "databases": [{ "name": "parti-pull-street", "role": "write", "link": "lastdb-read-v2.…" }] }
 ```
 
-A reader ignores members it does not know.
+A reader ignores members it does not know. A code from `devices grant` has neither
+`phrase` nor `seed`.
+
+## Connect your iPhone app to your Mac app
+
+There are two sides. The **host** is the app on the Mac that owns the data. It makes the
+phone's node and its permissions, and shows one code. The **device** is the app on the
+phone. It takes the code, and that is all it needs. There is no server to run, no account
+to make on the phone and no second step.
+
+Both sides are in one Swift package. In Xcode, add `https://github.com/EdgeVector/devices`
+at a commit, and import `LastDBDevices`. It brings the LastDB SDK with it.
+
+**Host (macOS)**
+
+```swift
+let code = try await DeviceHost().add(name: "Phone", databases: ["notes"])
+Image(code.qrCode!, scale: 1, label: Text("Scan with your phone"))
+```
+
+**Device (iOS)**
+
+```swift
+let device = LastDBDevice(app: "Notes")
+
+// Each start. It needs no network. Nil means that there is no connection yet.
+var databases = try await device.open()
+
+// The first time. DeviceScanner is a camera view.
+DeviceScanner { text in Task { databases = try await device.connect(text) } }
+
+// Then read, write and sync.
+try await device.run { db in try db.getRecord(database: id, schema: "notes/Note", hash: key) }
+try await device.sync()
+```
+
+What to know:
+
+- The Mac needs LastDB with the Devices app (`lastdb app install devices`), and the host app
+  cannot be sandboxed.
+- The iPhone app needs `NSCameraUsageDescription` in its Info.plist. Also accept a pasted
+  code: `connect` takes any text.
+- `connect` tries again by itself when the network drops. After an error, call it again with
+  the same code.
+- The code holds a private key. Show it once, and never log it. If nobody scanned it, call
+  `DeviceHost().remove(code.nodeKey)`.
+- Every record the phone writes has `created_by` set to `code.nodeKey`, so the host can tell
+  its devices apart.
+
+**A host in another language** runs the same command and shows `qr_svg` or `code`:
+
+```sh
+devices add --kind ios --name Phone --next-name --database notes --renew-days 3650 --json
+```
+
+**A code that ends by itself.** Add `--trial-minutes 10` in place of `--renew-days`. The
+access then ends after ten minutes unless the host runs `devices confirm <node key>`, such
+as when it sees the phone's first record.
 
 ## Storage
 

@@ -25,4 +25,27 @@ run remove gate-device --json >"$out/remove.json"
 jq -e '.entry_deleted == true' "$out/remove.json" >/dev/null
 run list --json >"$out/list.json"
 jq -e '.devices | length == 0' "$out/list.json" >/dev/null
-echo "devices gate: add, show, remove passed"
+
+# A phone's code is a trial: it holds the key as a seed, its access is not renewed, and
+# confirm turns the renewal on.
+for expected in Phone "Phone 2"; do
+  run add --kind ios --name Phone --next-name --database gate-database --trial-minutes 10 --json >"$out/trial.json"
+  jq -e --arg name "$expected" '.device.name == $name and .device.grants[0].renew_until_ms == 0' "$out/trial.json" >/dev/null
+done
+python3 - "$out/trial.json" <<'PY'
+import base64, json, sys
+code = json.load(open(sys.argv[1]))["code"].split(".", 1)[1]
+body = json.loads(base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)))
+if "phrase" in body or len(base64.urlsafe_b64decode(body["seed"] + "=")) != 32:
+    raise SystemExit("a phone's code must hold the key as a 32-byte seed and no words")
+PY
+key="$(jq -r .device.node_key "$out/trial.json")"
+run show "$key" --json >"$out/show.json"
+jq -e '.grants[0].in_force | .role == "write" and .renew_until_ms == null' "$out/show.json" >/dev/null
+run confirm "$key" --renew-days 365 --json >/dev/null
+run show "$key" --json >"$out/show.json"
+jq -e '.grants[0].in_force.renew_until_ms > (now * 1000)' "$out/show.json" >/dev/null
+run list --json >"$out/list.json"
+jq -e '[.devices[].state] == ["waiting", "connected"]' "$out/list.json" >/dev/null
+
+echo "devices gate: add, show, remove, trial and confirm passed"
