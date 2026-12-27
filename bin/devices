@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+# An app that starts this command can have a short PATH without bun, such as one that was
+# opened from the Finder.
+PATH="$PATH:${BUN_INSTALL:-$HOME/.bun}/bin:/opt/homebrew/bin:/usr/local/bin"
+command -v bun >/dev/null || { echo "Devices needs bun: https://bun.sh" >&2; exit 1; }
 exec bun ./app.ts "$@"
