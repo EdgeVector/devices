@@ -78,7 +78,7 @@ public actor DeviceSetup {
         let end = clock.now.advanced(by: .seconds(patience))
         while true {
             try Task.checkCancellation()
-            let (done, problem) = await turn()
+            let (done, problem) = try await turn()
             if done { return code.databases.indices.compactMap { joined[$0] } }
             let step: Step = joined.count == code.databases.count ? .waitingForAccess : .joining
             onProgress(Progress(step: step, problem: problem))
@@ -88,35 +88,46 @@ public actor DeviceSetup {
     }
 
     /// One try of everything that is still to do.
-    private func turn() async -> (done: Bool, problem: String?) {
+    private func turn() async throws -> (done: Bool, problem: String?) {
         var problem: String?
-        func attempt<T>(_ work: () async throws -> T) async -> T? {
+        func attempt<T>(_ work: () async throws -> T) async throws -> T? {
             do {
+                try Task.checkCancellation()
                 return try await work()
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 problem = problem ?? error.localizedDescription
                 return nil
             }
         }
         if !registered {
-            registered = await attempt { try await node.register() } != nil
+            registered = try await attempt { try await node.register() } != nil
         }
         for (index, database) in code.databases.enumerated() where joined[index] == nil {
-            joined[index] = await attempt { try await node.join(link: database.link, name: database.name) }
+            joined[index] = try await attempt { try await node.join(link: database.link, name: database.name) }
         }
         guard joined.count == code.databases.count else { return (false, problem) }
         // Joining may have brought the grant already.
-        if await hasAccess() { return (true, nil) }
-        _ = await attempt { try await node.sync() }
-        return (await hasAccess(), problem)
+        if try await hasAccess() { return (true, nil) }
+        _ = try await attempt { try await node.sync() }
+        return (try await hasAccess(), problem)
     }
 
-    private func hasAccess() async -> Bool {
+    private func hasAccess() async throws -> Bool {
         for (index, database) in code.databases.enumerated() {
-            guard let id = joined[index],
-                  let role = (try? await node.role(database: id)) ?? nil,
-                  role == "write" || role == database.role
-            else { return false }
+            try Task.checkCancellation()
+            guard let id = joined[index] else { return false }
+            let role: String?
+            do {
+                role = try await node.role(database: id)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return false
+            }
+            try Task.checkCancellation()
+            guard let role, role == "write" || role == database.role else { return false }
         }
         return true
     }

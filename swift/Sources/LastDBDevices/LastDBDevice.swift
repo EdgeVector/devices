@@ -26,6 +26,7 @@ public final class LastDBDevice: @unchecked Sendable {
     public static let cloud = "https://api.lastdb.com"
 
     private let core = CoreThread()
+    private let lifecycle = DeviceLifecycle()
     private let relayURL: String
     private let seedStore: any SeedStore
     /// Holds the node's home and, once connected, the list of databases.
@@ -64,27 +65,31 @@ public final class LastDBDevice: @unchecked Sendable {
         patience: TimeInterval = 120,
         onProgress: @escaping @Sendable (DeviceSetup.Progress) -> Void = { _ in }
     ) async throws -> [Database] {
-        let run = try await core.run { [self] () -> DeviceSetup in
-            if let setup, setup.code.seed == code.seed { return setup.run }
-            let run = DeviceSetup(code: code, node: Node(device: self), patience: patience, onProgress: onProgress)
-            setup = (code, run)
-            return run
+        try await lifecycle.run { [self] in
+            let run = try await core.run { [self] () -> DeviceSetup in
+                if let setup, setup.code.seed == code.seed { return setup.run }
+                let run = DeviceSetup(code: code, node: Node(device: self), patience: patience, onProgress: onProgress)
+                setup = (code, run)
+                return run
+            }
+            let ids = try await run.run()
+            let databases = zip(ids, code.databases).map { Database(id: $0, name: $1.name, role: $1.role) }
+            try await core.run { [self] in
+                try JSONEncoder().encode(databases).write(to: list, options: .atomic)
+                setup = nil
+            }
+            return databases
         }
-        let ids = try await run.run()
-        let databases = zip(ids, code.databases).map { Database(id: $0, name: $1.name, role: $1.role) }
-        try await core.run { [self] in
-            try JSONEncoder().encode(databases).write(to: list, options: .atomic)
-            setup = nil
-        }
-        return databases
     }
 
     /// Open the node this device already has. It needs no network. Nil: show the scanner.
     public func open() async throws -> [Database]? {
-        try await core.run { [self] in
-            guard let data = try? Data(contentsOf: list), let seed = try seedStore.load() else { return nil }
-            if db == nil { try start(seed: seed) }
-            return try JSONDecoder().decode([Database].self, from: data)
+        try await lifecycle.run { [self] in
+            try await core.run { [self] in
+                guard let data = try? Data(contentsOf: list), let seed = try seedStore.load() else { return nil }
+                if db == nil { try start(seed: seed) }
+                return try JSONDecoder().decode([Database].self, from: data)
+            }
         }
     }
 
@@ -110,20 +115,24 @@ public final class LastDBDevice: @unchecked Sendable {
     /// Another part of the same app can then open the same node without making a second
     /// identity or copying its home.
     public func close() async throws {
-        try await core.run { [self] in
-            try db?.close()
-            db = nil
-            registered = false
-            setup = nil
+        try await lifecycle.close { [self] in
+            try await core.run { [self] in
+                try db?.close()
+                db = nil
+                registered = false
+                setup = nil
+            }
         }
     }
 
     /// Forget the key and everything on this device. On the host, remove the device too.
     public func disconnect() async throws {
-        try await core.run { [self] in
-            setup = nil
-            try clear()
-            try seedStore.delete()
+        try await lifecycle.close { [self] in
+            try await core.run { [self] in
+                setup = nil
+                try clear()
+                try seedStore.delete()
+            }
         }
     }
 
@@ -181,6 +190,48 @@ public final class LastDBDevice: @unchecked Sendable {
         func role(database: String) async throws -> String? {
             try await device.run { db in try db.databaseRole(database: database) }
         }
+    }
+}
+
+/// Keeps setup and open work on the owning side of the close boundary. Closing rejects
+/// new work, cancels every operation already admitted, and waits until none can enqueue
+/// another core-thread mutation before it closes the node.
+private actor DeviceLifecycle {
+    private struct Operation: Sendable {
+        let cancel: @Sendable () -> Void
+        let drained: Task<Void, Never>
+    }
+
+    private var operations: [UUID: Operation] = [:]
+    private var isClosing = false
+
+    func run<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        guard !isClosing else { throw CancellationError() }
+        let id = UUID()
+        let task = Task { try await work() }
+        let drained = Task { _ = try? await task.value }
+        operations[id] = Operation(cancel: { task.cancel() }, drained: drained)
+        defer { operations[id] = nil }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func close(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        guard !isClosing else { throw CancellationError() }
+        isClosing = true
+        defer { isClosing = false }
+
+        let admitted = Array(operations.values)
+        for operation in admitted {
+            operation.cancel()
+        }
+        for operation in admitted {
+            await operation.drained.value
+        }
+        try await work()
     }
 }
 
