@@ -54,7 +54,16 @@ public final class LastDBDevice: @unchecked Sendable {
         patience: TimeInterval = 120,
         onProgress: @escaping @Sendable (DeviceSetup.Progress) -> Void = { _ in }
     ) async throws -> [Database] {
-        let code = try DeviceCode(text)
+        try await connect(try DeviceCode(text), patience: patience, onProgress: onProgress)
+    }
+
+    /// Set this device up from a code an app has already read. This keeps compatibility
+    /// adapters in the app while the library remains the one owner of device setup.
+    public func connect(
+        _ code: DeviceCode,
+        patience: TimeInterval = 120,
+        onProgress: @escaping @Sendable (DeviceSetup.Progress) -> Void = { _ in }
+    ) async throws -> [Database] {
         let run = try await core.run { [self] () -> DeviceSetup in
             if let setup, setup.code.seed == code.seed { return setup.run }
             let run = DeviceSetup(code: code, node: Node(device: self), patience: patience, onProgress: onProgress)
@@ -94,6 +103,18 @@ public final class LastDBDevice: @unchecked Sendable {
             guard let db else { throw NotConnected() }
             try register()
             return try db.syncChanged()
+        }
+    }
+
+    /// Close this process's handle to the node, keeping its key, databases and local data.
+    /// Another part of the same app can then open the same node without making a second
+    /// identity or copying its home.
+    public func close() async throws {
+        try await core.run { [self] in
+            try db?.close()
+            db = nil
+            registered = false
+            setup = nil
         }
     }
 
