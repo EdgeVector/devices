@@ -54,30 +54,61 @@ devices remove "Chrome on the Mac"
 A reader ignores members it does not know. A code from `devices grant` has neither
 `phrase` nor `seed`.
 
-## Extend an app to a phone
+## Connect your iPhone app to your Mac app
 
-The app on the Mac declares `devices` as a dependency and shows the code:
+There are two sides. The **host** is the app on the Mac that owns the data. It makes the
+phone's node and its permissions, and shows one code. The **device** is the app on the
+phone. It takes the code, and that is all it needs. There is no server to run, no account
+to make on the phone and no second step.
 
-1. `devices add --kind ios --name Phone --next-name --database <chat> --trial-minutes 10 --json`
-   gives the code to show as a QR code. Error correction level L keeps it easy to scan.
-2. The phone sets itself up from the code, then writes a first record of the app's own. The
-   record's `created_by` is the phone's node key, which no other member can fake.
-3. When the app sees that record, it runs `devices confirm <node key> --renew-days 365`.
+Both sides are in one Swift package. In Xcode, add `https://github.com/EdgeVector/devices`
+at a commit, and import `LastDBDevices`. It brings the LastDB SDK with it.
 
-The app on the phone adds this repository as a Swift package and uses `LastDBDevices`. It
-has no dependencies: the app connects its own LastDB SDK through the five calls of
-`DeviceNode`.
+**Host (macOS)**
 
 ```swift
-import LastDBDevices
-
-let code = try DeviceCode(scanned)
-let setup = DeviceSetup(code: code, node: myNode) { progress in show(progress) }
-let databases = try await setup.run()
+let code = try await DeviceHost().add(name: "Phone", databases: ["notes"])
+Image(code.qrCode!, scale: 1, label: Text("Scan with your phone"))
 ```
 
-`run()` tries again after a lost connection. When it throws `NoAccess`, call it again to go
-on with the same code.
+**Device (iOS)**
+
+```swift
+let device = LastDBDevice(app: "Notes")
+
+// Each start. It needs no network. Nil means that there is no connection yet.
+var databases = try await device.open()
+
+// The first time. DeviceScanner is a camera view.
+DeviceScanner { text in Task { databases = try await device.connect(text) } }
+
+// Then read, write and sync.
+try await device.run { db in try db.getRecord(database: id, schema: "notes/Note", hash: key) }
+try await device.sync()
+```
+
+What to know:
+
+- The Mac needs LastDB with the Devices app (`lastdb app install devices`), and the host app
+  cannot be sandboxed.
+- The iPhone app needs `NSCameraUsageDescription` in its Info.plist. Also accept a pasted
+  code: `connect` takes any text.
+- `connect` tries again by itself when the network drops. After an error, call it again with
+  the same code.
+- The code holds a private key. Show it once, and never log it. If nobody scanned it, call
+  `DeviceHost().remove(code.nodeKey)`.
+- Every record the phone writes has `created_by` set to `code.nodeKey`, so the host can tell
+  its devices apart.
+
+**A host in another language** runs the same command and shows `qr_svg` or `code`:
+
+```sh
+devices add --kind ios --name Phone --next-name --database notes --renew-days 3650 --json
+```
+
+**A code that ends by itself.** Add `--trial-minutes 10` in place of `--renew-days`. The
+access then ends after ten minutes unless the host runs `devices confirm <node key>`, such
+as when it sees the phone's first record.
 
 ## Storage
 

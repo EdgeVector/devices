@@ -47,3 +47,12 @@ export async function qr(token: string): Promise<string | null> {
     return null;
   }
 }
+
+/* The same QR code as an SVG picture, for a host app that shows it on its own screen. */
+export async function qrSvg(token: string): Promise<string | null> {
+  try {
+    return await QRCode.toString(token, { type: 'svg', margin: 2, errorCorrectionLevel: 'L' });
+  } catch {
+    return null;
+  }
+}

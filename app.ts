@@ -6,7 +6,7 @@
    once and never stored; the list keeps the public node key and the grants. */
 import { connectApp } from '@lastdb/app-sdk';
 import manifest from './lastdb-app.json';
-import { encode, qr, type CodeDatabase, type DeviceCode } from './src/code.ts';
+import { encode, qr, qrSvg, type CodeDatabase, type DeviceCode } from './src/code.ts';
 import { mint } from './src/key.ts';
 
 const APP = manifest.app_id;
@@ -245,7 +245,7 @@ function freeName(name: string, taken: Set<string>, next: boolean): string {
 async function show(code: DeviceCode, flags: { [name: string]: string[] }, device: Device, phrase?: string) {
   const token = encode(code);
   if (flags['--json']) {
-    console.log(JSON.stringify({ device, code: token, ...(phrase ? { phrase } : {}) }));
+    console.log(JSON.stringify({ device, code: token, qr_svg: await qrSvg(token), ...(phrase ? { phrase } : {}) }));
     return;
   }
   console.log(`${device.name} (${device.kind})  node ${device.node_key}`);

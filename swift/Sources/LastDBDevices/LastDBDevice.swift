@@ -1,0 +1,208 @@
+import Foundation
+@_exported import LastDB
+
+/// The device side: this app's own LastDB node, set up from the code that the host shows.
+///
+///     let device = LastDBDevice(app: "Notes")
+///     let databases = try await device.connect(scannedText)   // the first time
+///     let databases = try await device.open()                 // each start after that
+///     try await device.run { db in try db.getRecord(...) }
+///
+/// The key is kept in the Keychain of this device only.
+public final class LastDBDevice: @unchecked Sendable {
+    /// A database this device was given.
+    public struct Database: Codable, Sendable, Equatable {
+        public let id: String
+        /// The name it has on the host.
+        public let name: String?
+        /// `read` or `write`.
+        public let role: String
+    }
+
+    public struct NotConnected: LocalizedError, Sendable {
+        public var errorDescription: String? { "This device is not connected yet." }
+    }
+
+    public static let cloud = "https://api.lastdb.com"
+
+    private let core = CoreThread()
+    private let relayURL: String
+    private let seedStore: any SeedStore
+    /// Holds the node's home and, once connected, the list of databases.
+    private let directory: URL
+    /// These three are used on the core thread only.
+    private var db: LastDB?
+    private var registered = false
+    private var setup: (code: DeviceCode, run: DeviceSetup)?
+
+    private var home: URL { directory.appendingPathComponent("node", isDirectory: true) }
+    private var list: URL { directory.appendingPathComponent("databases.json") }
+
+    /// `app` names the folder and the Keychain item, so it must not change between versions.
+    /// Pass `relayURL` only to try the app against `lastdb dev`.
+    public init(app: String, relayURL: String = LastDBDevice.cloud, directory: URL? = nil, seedStore: (any SeedStore)? = nil) {
+        self.relayURL = relayURL
+        self.directory = directory
+            ?? URL.applicationSupportDirectory.appendingPathComponent("\(app)-device", isDirectory: true)
+        self.seedStore = seedStore ?? KeychainSeedStore(account: "device:\(app)")
+    }
+
+    /// Set this device up from the text of the host's code. What an earlier code set up is
+    /// replaced. After an error, call it again with the same code: it goes on where it was.
+    public func connect(
+        _ text: String,
+        patience: TimeInterval = 120,
+        onProgress: @escaping @Sendable (DeviceSetup.Progress) -> Void = { _ in }
+    ) async throws -> [Database] {
+        let code = try DeviceCode(text)
+        let run = try await core.run { [self] () -> DeviceSetup in
+            if let setup, setup.code.seed == code.seed { return setup.run }
+            let run = DeviceSetup(code: code, node: Node(device: self), patience: patience, onProgress: onProgress)
+            setup = (code, run)
+            return run
+        }
+        let ids = try await run.run()
+        let databases = zip(ids, code.databases).map { Database(id: $0, name: $1.name, role: $1.role) }
+        try await core.run { [self] in
+            try JSONEncoder().encode(databases).write(to: list, options: .atomic)
+            setup = nil
+        }
+        return databases
+    }
+
+    /// Open the node this device already has. It needs no network. Nil: show the scanner.
+    public func open() async throws -> [Database]? {
+        try await core.run { [self] in
+            guard let data = try? Data(contentsOf: list), let seed = try seedStore.load() else { return nil }
+            if db == nil { try start(seed: seed) }
+            return try JSONDecoder().decode([Database].self, from: data)
+        }
+    }
+
+    /// Work with the node. Calls run one after the other, away from the main thread.
+    public func run<T>(_ work: @escaping (LastDB) throws -> T) async throws -> T {
+        try await core.run { [self] in
+            guard let db else { throw NotConnected() }
+            return try work(db)
+        }
+    }
+
+    /// Send and fetch changes once. Returns the ids of the databases that changed.
+    @discardableResult
+    public func sync() async throws -> [String] {
+        try await core.run { [self] in
+            guard let db else { throw NotConnected() }
+            try register()
+            return try db.syncChanged()
+        }
+    }
+
+    /// Forget the key and everything on this device. On the host, remove the device too.
+    public func disconnect() async throws {
+        try await core.run { [self] in
+            setup = nil
+            try clear()
+            try seedStore.delete()
+        }
+    }
+
+    // MARK: - On the core thread
+
+    private func start(seed: Data) throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        db = try LastDB.open(Configuration(
+            dataDirectory: home, relayURL: relayURL, seedStore: seedStore, seed: seed,
+            persistInjectedSeed: false, allowNewHomeWithoutSeed: false
+        ))
+    }
+
+    private func clear() throws {
+        try? db?.close()
+        db = nil
+        registered = false
+        if FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    private func register() throws {
+        guard !registered, let db else { return }
+        // A `lastdb dev` relay on this Mac has no accounts.
+        let local = ["127.0.0.1", "localhost", "[::1]", "::1"].contains(URL(string: relayURL)?.host() ?? "")
+        if !local { try db.connectCloud() }
+        registered = true
+    }
+
+    /// The setup's view of this device.
+    private struct Node: DeviceNode {
+        unowned let device: LastDBDevice
+
+        func begin(seed: Data) async throws {
+            try await device.core.run { [device] in
+                try device.clear()
+                try device.seedStore.save(seed)
+                try device.start(seed: seed)
+            }
+        }
+
+        func register() async throws {
+            try await device.core.run { [device] in try device.register() }
+        }
+
+        func join(link: String, name: String?) async throws -> String {
+            try await device.run { db in try db.acceptLink(link: link, name: name ?? "shared").id }
+        }
+
+        func sync() async throws {
+            try await device.run { db in _ = try db.syncChanged() }
+        }
+
+        func role(database: String) async throws -> String? {
+            try await device.run { db in try db.databaseRole(database: database) }
+        }
+    }
+}
+
+/// One thread with a 64 MiB stack that runs every call into the LastDB core, in order. The
+/// core needs more stack than a Swift task has.
+private final class CoreThread: @unchecked Sendable {
+    private final class Queue: @unchecked Sendable {
+        let condition = NSCondition()
+        var jobs: [() -> Void] = []
+        var ended = false
+    }
+
+    private let queue = Queue()
+
+    init() {
+        let thread = Thread { [queue] in
+            while true {
+                queue.condition.lock()
+                while queue.jobs.isEmpty, !queue.ended { queue.condition.wait() }
+                guard !queue.jobs.isEmpty else { return queue.condition.unlock() }
+                let job = queue.jobs.removeFirst()
+                queue.condition.unlock()
+                job()
+            }
+        }
+        thread.name = "lastdb-device"
+        thread.stackSize = 64 * 1024 * 1024
+        thread.start()
+    }
+
+    deinit {
+        queue.condition.lock()
+        queue.ended = true
+        queue.condition.signal()
+        queue.condition.unlock()
+    }
+
+    func run<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.condition.lock()
+            queue.jobs.append { continuation.resume(with: Result(catching: work)) }
+            queue.condition.signal()
+            queue.condition.unlock()
+        }
+    }
+}
