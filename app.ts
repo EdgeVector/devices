@@ -149,22 +149,33 @@ async function all(db: Db, home: string): Promise<{ device: Device; revision: st
 /* On trial: added with --trial-minutes and not confirmed yet. */
 const onTrial = (device: Device) => device.grants.length > 0 && device.grants.every((g) => g.renew_until_ms === 0);
 
-/* Take the entries of codes that nobody used off the list. Their access ended by itself. */
+/* Settle the entries whose trial is long over. A device that still has access was kept by its
+   app and stays on the list as connected. Any other entry is a code that nobody used. */
 async function sweep(db: Db, home: string, rows: { device: Device; revision: string }[]) {
-  const old = (device: Device) => onTrial(device) && Date.now() - device.created_at_ms > MAX_TRIAL_MINUTES * MINUTE;
   const kept: typeof rows = [];
   for (const row of rows) {
-    if (!old(row.device)) {
+    const { device, revision } = row;
+    if (!onTrial(device) || Date.now() - device.created_at_ms <= MAX_TRIAL_MINUTES * MINUTE) {
       kept.push(row);
       continue;
     }
+    const key = { hash: device.node_key };
     try {
-      await db.write({
-        database: home,
-        mutations: [{ schema: SCHEMA, op: 'delete', key: { hash: row.device.node_key }, revision: row.revision }],
-      });
+      const grants = await Promise.all(device.grants.map(async (grant) => {
+        const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
+        const until = members.find((m) => m.signer === device.node_key)?.renew_until_ms ?? 0;
+        return { ...grant, renew_until_ms: until > Date.now() ? until : 0 };
+      }));
+      const next: Device = { ...device, grants };
+      if (onTrial(next)) {
+        await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'delete', key, revision }] });
+      } else {
+        kept.push({ device: next, revision });
+        await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'replace', key, revision, record: next as never }] });
+      }
     } catch {
-      /* another command changed the entry; the next one looks again */
+      /* another command changed the entry, or a database cannot be asked now; the next one looks again */
+      if (!kept.some((other) => other.device.node_key === device.node_key)) kept.push(row);
     }
   }
   return kept;
