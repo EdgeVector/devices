@@ -62,7 +62,7 @@ phone. It takes the code, and that is all it needs. There is no server to run, n
 to make on the phone and no second step.
 
 Both sides are in one Swift package. In Xcode, add `https://github.com/EdgeVector/devices`
-at a commit, and import `LastDBDevices`. It brings the LastDB SDK with it.
+at version `0.2.1` or later, and import `LastDBDevices`. It brings the LastDB SDK with it.
 
 **Host (macOS)**
 
