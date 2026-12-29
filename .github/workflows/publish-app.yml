@@ -43,3 +43,32 @@ jobs:
       promote-stable: ${{ github.event_name == 'workflow_run' || inputs.channel == 'auto' || inputs.channel == 'stable' }}
     secrets:
       publish-key: ${{ secrets.LASTDB_PUBLISH_KEY }}
+
+  version-tag:
+    # Swift Package Manager reads the version of `LastDBDevices` from this tag.
+    name: Tag the version
+    needs: publish
+    # app-ci-rules-ok: the tag marks a main commit that ci-required passed and the registry accepted
+    if: ${{ needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Create the tag when the version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -er .version lastdb-app.json)"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$version")" ]; then
+            echo "Tag $version already exists"
+            exit 0
+          fi
+          sha="$(git rev-parse HEAD)"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$version" -f sha="$sha" > /dev/null
+          echo "Created tag $version at $sha"
