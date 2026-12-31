@@ -62,7 +62,7 @@ phone. It takes the code, and that is all it needs. There is no server to run, n
 to make on the phone and no second step.
 
 Both sides are in one Swift package. In Xcode, add `https://github.com/EdgeVector/devices`
-at version `0.2.1` or later, and import `LastDBDevices`. It brings the LastDB SDK with it.
+at version `0.3.0` or later, and import `LastDBDevices`. It brings the LastDB SDK with it.
 
 **Host (macOS)**
 
@@ -82,9 +82,10 @@ var databases = try await device.open()
 // The first time. DeviceScanner is a camera view.
 DeviceScanner { text in Task { databases = try await device.connect(text) } }
 
-// Then read, write and sync.
+// Then read, write and sync. Nothing syncs until you call `sync`: when the app comes to the
+// screen, after a write, and on a timer while someone is looking.
 try await device.run { db in try db.getRecord(database: id, schema: "notes/Note", hash: key) }
-try await device.sync()
+let report = try await device.sync()      // each database: outcome, unsent, more
 ```
 
 What to know:
