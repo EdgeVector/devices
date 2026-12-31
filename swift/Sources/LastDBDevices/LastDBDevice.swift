@@ -101,13 +101,15 @@ public final class LastDBDevice: @unchecked Sendable {
         }
     }
 
-    /// Send and fetch changes once. Returns the ids of the databases that changed.
+    /// Send and fetch changes, for `budget` at most while there is more to do. Nothing syncs
+    /// until the app calls this. Being offline does not throw: the report says how each database
+    /// ended, and `db.changes` which records are new.
     @discardableResult
-    public func sync() async throws -> [String] {
+    public func sync(budget: Duration = .seconds(5)) async throws -> SyncReport {
         try await core.run { [self] in
             guard let db else { throw NotConnected() }
             try register()
-            return try db.syncChanged()
+            return try db.sync(budget: budget)
         }
     }
 
@@ -163,6 +165,9 @@ public final class LastDBDevice: @unchecked Sendable {
         registered = true
     }
 
+    /// Why a database did not sync during the setup.
+    private struct SyncProblem: LocalizedError { let errorDescription: String? }
+
     /// The setup's view of this device.
     private struct Node: DeviceNode {
         unowned let device: LastDBDevice
@@ -184,7 +189,10 @@ public final class LastDBDevice: @unchecked Sendable {
         }
 
         func sync() async throws {
-            try await device.run { db in _ = try db.syncChanged() }
+            let report = try await device.run { db in try db.sync(budget: .zero) }
+            if let failed = report.databases.first(where: { $0.outcome != .ok }) {
+                throw SyncProblem(errorDescription: failed.reason ?? "\(failed.outcome)")
+            }
         }
 
         func role(database: String) async throws -> String? {

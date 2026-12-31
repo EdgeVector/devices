@@ -105,7 +105,21 @@ final class Phone {
         _ = try await device!.run { try $0.deleteRecord(database: id, schema: schema, hash: key) }
     }
 
-    func sync() async throws { try await device!.sync() }
+    /// One sync. A database that could not finish is a failed one here.
+    func sync() async throws {
+        let report = try await device!.sync()
+        if let failed = report.databases.first(where: { $0.outcome != .ok }) {
+            throw Failed("\(failed.outcome): \(failed.reason ?? "")")
+        }
+    }
+
+    /// One sync without a network. It must say so, and count what waits.
+    func syncOffline() async throws {
+        let report = try await device!.sync()
+        guard let held = report.databases.first(where: { $0.id == database }), held.outcome == .offline, held.unsent > 0 else {
+            throw Failed("a sync without a network said \(report)")
+        }
+    }
 
     func records() async throws -> [String: String] {
         let id = database
@@ -230,7 +244,7 @@ func batch(_ prefix: String, _ count: Int) -> [String: String] {
     try await two.start(online: false)
     try await two.put(offline)
     let tried = clock.now
-    try? await two.sync()
+    try await two.syncOffline()
     print("     (one sync without a network gave up after \((clock.now - tried).components.seconds) s)")
     guard try await two.records().count == expected.count + offline.count else {
         throw Failed("phone two does not hold what it wrote offline")
