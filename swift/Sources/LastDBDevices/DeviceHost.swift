@@ -45,15 +45,32 @@ public struct DeviceHost: Sendable {
     /// The access is there at once and stays until `remove`, for ten years at most. Remove a
     /// device whose code nobody scanned: until then the code works for whoever has it.
     public func add(name: String, databases: [String]) async throws -> Code {
+        try await add(name: name, databases: databases, term: ["--renew-days", "3650"])
+    }
+
+    /// Make a temporary grant that expires unless `confirm` is called after the app
+    /// independently observes the new device. `minutes` must be a whole number accepted
+    /// by the installed Devices command.
+    public func add(name: String, databases: [String], trialMinutes: Int) async throws -> Code {
+        try await add(name: name, databases: databases, term: ["--trial-minutes", String(trialMinutes)])
+    }
+
+    private func add(name: String, databases: [String], term: [String]) async throws -> Code {
         struct Reply: Decodable {
             struct Device: Decodable { var node_key: String; var name: String }
             var device: Device
             var code: String
         }
-        let arguments = ["add", "--kind", "ios", "--name", name, "--next-name", "--renew-days", "3650", "--json"]
+        let arguments = ["add", "--kind", "ios", "--name", name, "--next-name", "--json"] + term
             + databases.flatMap { ["--database", $0] }
         let reply = try JSONDecoder().decode(Reply.self, from: try await run(arguments))
         return Code(text: reply.code, nodeKey: reply.device.node_key, name: reply.device.name)
+    }
+
+    /// Renew a trial after the host has verified the device arrived. This does not itself
+    /// verify that the phone connected. Devices applies its normal renewal period.
+    public func confirm(_ device: String) async throws {
+        _ = try await run(["confirm", device, "--json"])
     }
 
     /// Stop a device's access. `device` is its name or node key.
