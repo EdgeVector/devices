@@ -59,20 +59,27 @@ enum Mac {
 /// One phone: what it keeps between starts, and the running library.
 final class Phone {
     let name: String
-    private let seeds = MemorySeedStore()
+    private let seeds: MemorySeedStore
     private(set) var device: LastDBDevice?
-    private var database = ""
+    private(set) var database = ""
 
-    init(_ name: String) { self.name = name }
+    init(_ name: String, seed: Data? = nil, database: String = "") {
+        self.name = name
+        self.database = database
+        seeds = MemorySeedStore(seed: seed)
+    }
 
-    private func make(_ relay: String) -> LastDBDevice {
+    /// What opens this phone again in another process.
+    func seed() throws -> Data? { try seeds.load() }
+
+    private func make() -> LastDBDevice {
         let made = LastDBDevice(app: "check", relayURL: relay, directory: scratch.appendingPathComponent(name), seedStore: seeds)
         device = made
         return made
     }
 
     func connect(_ code: DeviceHost.Code) async throws {
-        let databases = try await make(relay).connect(code.text, patience: 30)
+        let databases = try await make().connect(code.text, patience: 30)
         guard databases.count == 1, databases[0].role == "write" else { throw Failed("\(name) did not get its access") }
         database = databases[0].id
         guard try await device!.run({ try $0.nodeKey() }) == code.nodeKey else { throw Failed("\(name) has another key") }
@@ -84,9 +91,9 @@ final class Phone {
         device = nil
     }
 
-    /// Start the app again. Without a network, the relay is an address that nobody answers.
-    func start(online: Bool = true) async throws {
-        guard try await make(online ? relay : "http://127.0.0.1:9").open()?.count == 1 else {
+    /// Start the app again.
+    func start() async throws {
+        guard try await make().open()?.count == 1 else {
             throw Failed("\(name) forgot its database")
         }
     }
@@ -241,17 +248,9 @@ func batch(_ prefix: String, _ count: Int) -> [String: String] {
     }
     let offline = batch("offline", 25)
     try await two.quit()
-    try await two.start(online: false)
-    try await two.put(offline)
-    let tried = clock.now
-    try await two.syncOffline()
-    print("     (one sync without a network gave up after \((clock.now - tried).components.seconds) s)")
-    guard try await two.records().count == expected.count + offline.count else {
-        throw Failed("phone two does not hold what it wrote offline")
-    }
+    try await writeElsewhere(as: two, offline, held: expected.count)
     guard try Mac.records() == expected else { throw Failed("phone two was not offline") }
     try await step("a phone that wrote without a network sends it later") {
-        try await two.quit()
         expect(offline)
         try await two.start()
     }
@@ -259,6 +258,10 @@ func batch(_ prefix: String, _ count: Int) -> [String: String] {
 }
 
 do {
+    if CommandLine.arguments.last == "offline" {
+        try await writeOffline()
+        exit(0)
+    }
     try await check()
     print("sync check: the Mac and both phones agreed after every step")
 } catch {
