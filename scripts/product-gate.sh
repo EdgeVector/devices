@@ -45,6 +45,9 @@ jq -e '.grants[0].in_force | .role == "write" and .renew_until_ms == null' "$out
 run confirm "$key" --renew-days 365 --json >/dev/null
 run show "$key" --json >"$out/show.json"
 jq -e '.grants[0].in_force.renew_until_ms > (now * 1000)' "$out/show.json" >/dev/null
+run confirm "$key" --renew-days 30 --json >/dev/null
+run show "$key" --json >"$out/show.json"
+jq -e '.grants[0].in_force.renew_until_ms > ((now + 300 * 86400) * 1000)' "$out/show.json" >/dev/null
 run list --json >"$out/list.json"
 jq -e '[.devices[].state] == ["waiting", "connected"]' "$out/list.json" >/dev/null
 

@@ -120,9 +120,12 @@ let code = try await host.add(name: "Phone", databases: ["notes"], trialMinutes:
 try await host.confirm(code.nodeKey)
 ```
 
-Confirm does not detect a connection; the host must verify it before calling confirm.
-An unattributed record or its creator metadata alone does not authenticate its latest writer.
-The trial limits an unused code, but the code remains a secret while it is valid.
+`host.confirm(code.nodeKey)` requires the 64-character lowercase hex `nodeKey` (not a
+display name) and defaults to `renewDays: 3650` (matching `add`). Calling `confirm` again
+is idempotent on retry and never shortens an existing longer renewal. Confirm does not
+detect a connection; the host must verify arrival before calling it. An unattributed record
+or its creator metadata alone does not authenticate its latest writer. The trial limits an
+unused code, but the code remains a secret while it is valid.
 
 ## Storage
 

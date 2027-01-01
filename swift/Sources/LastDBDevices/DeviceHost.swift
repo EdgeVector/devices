@@ -68,9 +68,19 @@ public struct DeviceHost: Sendable {
     }
 
     /// Renew a trial after the host has verified the device arrived. This does not itself
-    /// verify that the phone connected. Devices applies its normal renewal period.
-    public func confirm(_ device: String) async throws {
-        _ = try await run(["confirm", device, "--json"])
+    /// verify that the phone connected. `nodeKey` must be the device's 64-character lowercase
+    /// hex public key; `renewDays` defaults to 3650 (matching `add`). Calling `confirm` again
+    /// is idempotent on retry and never shortens an existing longer renewal.
+    public func confirm(_ nodeKey: String, renewDays: Int = 3650) async throws {
+        guard nodeKey.utf8.count == 64,
+              nodeKey.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains($0) })
+        else {
+            throw Failure(message: "DeviceHost.confirm requires a 64-character lowercase hex node key")
+        }
+        guard (1...3650).contains(renewDays) else {
+            throw Failure(message: "renewDays must be from 1 to 3650")
+        }
+        _ = try await run(["confirm", nodeKey, "--renew-days", String(renewDays), "--json"])
     }
 
     /// Stop a device's access. `device` is its name or node key.
