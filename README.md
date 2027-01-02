@@ -108,8 +108,24 @@ devices add --kind ios --name Phone --next-name --database notes --renew-days 36
 ```
 
 **A code that ends by itself.** Add `--trial-minutes 10` in place of `--renew-days`. The
-access then ends after ten minutes unless the host runs `devices confirm <node key>`, such
-as when it sees the phone's first record.
+access then ends after ten minutes unless the host runs `devices confirm <node key>` after
+authenticating the phone's arrival.
+
+Swift hosts can use the same temporary grant without changing the existing `add` default:
+
+```swift
+let host = DeviceHost()
+let code = try await host.add(name: "Phone", databases: ["notes"], trialMinutes: 10)
+// Show code once. After authenticating the phone's arrival:
+try await host.confirm(code.nodeKey)
+```
+
+`host.confirm(code.nodeKey)` requires the 64-character lowercase hex `nodeKey` (not a
+display name) and defaults to `renewDays: 3650` (matching `add`). Calling `confirm` again
+is idempotent on retry and never shortens an existing longer renewal. Confirm does not
+detect a connection; the host must verify arrival before calling it. An unattributed record
+or its creator metadata alone does not authenticate its latest writer. The trial limits an
+unused code, but the code remains a secret while it is valid.
 
 ## Storage
 

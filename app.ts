@@ -148,6 +148,8 @@ async function all(db: Db, home: string): Promise<{ device: Device; revision: st
 
 /* On trial: added with --trial-minutes and not confirmed yet. */
 const onTrial = (device: Device) => device.grants.length > 0 && device.grants.every((g) => g.renew_until_ms === 0);
+/* Unconfirmed: at least one grant is still on trial (including after a partial confirm). */
+const needsConfirm = (device: Device) => device.grants.length > 0 && device.grants.some((g) => g.renew_until_ms === 0);
 
 /* Settle the entries whose trial is long over. A device that still has access was kept by its
    app and stays on the list as connected. Any other entry is a code that nobody used. */
@@ -333,25 +335,55 @@ async function main() {
   /* The app that asked for the device saw it arrive: what was a trial is renewed from now on. */
   if (command === 'confirm') {
     const { device, revision } = await named(db, home, rest[0]);
-    const renew_until_ms = Date.now() + renewDays(flags) * DAY;
-    for (const grant of device.grants) {
+    const requested_until_ms = Date.now() + renewDays(flags) * DAY;
+    const plan: { index: number; grant: Grant; live_renew: number; target_until_ms: number }[] = [];
+    for (let i = 0; i < device.grants.length; i += 1) {
+      const grant = device.grants[i];
       const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
       const member = members.find((m) => m.signer === device.node_key);
-      if (!member || member.until_ms - TRIAL_MARGIN <= Date.now()) {
+      const live_renew = member?.renew_until_ms ?? 0;
+      const now = Date.now();
+      if (!member || (live_renew <= now && member.until_ms - TRIAL_MARGIN <= now)) {
         throw new Refusal(`the access of ${device.name} has ended; add the device again`);
       }
+      const target_until_ms = Math.max(requested_until_ms, grant.renew_until_ms, live_renew);
+      plan.push({ index: i, grant, live_renew, target_until_ms });
     }
-    /* The list first: a device whose access is renewed must never be off it. When a grant
-       fails after this, the access ends by itself and confirm can run again. */
-    const next: Device = { ...device, grants: device.grants.map((g) => ({ ...g, renew_until_ms })) };
+    const updatedGrants = [...device.grants];
+    let changed = false;
+    try {
+      for (const { index, grant, live_renew, target_until_ms } of plan) {
+        if (live_renew < target_until_ms) {
+          await db.databasesGrantAction({
+            action: 'grant',
+            database: grant.database,
+            grantee: device.node_key,
+            role: grant.role,
+            renew_until_ms: target_until_ms,
+          });
+        }
+        if (updatedGrants[index].renew_until_ms !== target_until_ms) {
+          updatedGrants[index] = { ...grant, renew_until_ms: target_until_ms };
+          changed = true;
+        }
+      }
+    } catch (error) {
+      if (changed) {
+        const partial: Device = { ...device, grants: updatedGrants };
+        await db.write({
+          database: home,
+          mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision, record: partial as never }],
+        }).catch(() => {});
+      }
+      throw error;
+    }
+    const next: Device = { ...device, grants: updatedGrants };
     const write = await db.write({
       database: home,
       mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision, record: next as never }],
     });
     if (write.status !== 'applied') throw new Error(`the device list did not take the change: ${write.status}`);
-    for (const grant of device.grants) {
-      await db.databasesGrantAction({ action: 'grant', database: grant.database, grantee: device.node_key, role: grant.role, renew_until_ms });
-    }
+    const renew_until_ms = updatedGrants[0]?.renew_until_ms ?? requested_until_ms;
     if (flags['--json']) console.log(JSON.stringify({ device: next, renew_until_ms }));
     else console.log(`${device.name} is connected. Its access is renewed until ${new Date(renew_until_ms).toISOString()}.`);
     return;
@@ -359,7 +391,7 @@ async function main() {
 
   if (command === 'grant') {
     const { device, revision } = await named(db, home, rest[0]);
-    if (onTrial(device)) throw new Refusal(`${device.name} has not connected yet; confirm it before you add databases`);
+    if (needsConfirm(device)) throw new Refusal(`${device.name} has not connected yet; confirm it before you add databases`);
     const targets = await wanted(db, flags['--database'], home);
     const { grants, links } = await give(db, device.node_key, targets, { renewDays: renewDays(flags) });
     const kept = device.grants.filter((old) => !grants.some((fresh) => fresh.database === old.database));
@@ -373,7 +405,7 @@ async function main() {
   }
 
   if (command === 'list') {
-    const devices = (await sweep(db, home, await all(db, home))).map((row) => ({ ...row.device, state: onTrial(row.device) ? 'waiting' : 'connected' }));
+    const devices = (await sweep(db, home, await all(db, home))).map((row) => ({ ...row.device, state: needsConfirm(row.device) ? 'waiting' : 'connected' }));
     if (flags['--json']) console.log(JSON.stringify({ devices }));
     else if (devices.length === 0) console.log('No devices.');
     else {
@@ -414,16 +446,30 @@ async function main() {
       if (!device.grants.some(on(which))) throw new Refusal(`${device.name} has no grant on ${which}`);
     }
     const going = only ? device.grants.filter((g) => only.some((which) => on(which)(g))) : device.grants;
-    for (const grant of going) {
-      await take(db, grant.database, device.node_key);
-    }
     const key = { hash: device.node_key };
-    if (only) {
-      const next: Device = { ...device, grants: device.grants.filter((g) => !going.includes(g)) };
-      await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'replace', key, revision, record: next as never }] });
-    } else {
-      await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'delete', key, revision }] });
+    const removedIds = new Set<string>();
+    try {
+      for (const grant of going) {
+        await take(db, grant.database, device.node_key);
+        removedIds.add(grant.database);
+      }
+    } catch (error) {
+      if (removedIds.size > 0) {
+        const partial: Device = { ...device, grants: device.grants.filter((g) => !removedIds.has(g.database)) };
+        await db.write({
+          database: home,
+          mutations: [{ schema: SCHEMA, op: 'replace', key, revision, record: partial as never }],
+        }).catch(() => {});
+      }
+      throw error;
     }
+    const write = only
+      ? await db.write({
+          database: home,
+          mutations: [{ schema: SCHEMA, op: 'replace', key, revision, record: { ...device, grants: device.grants.filter((g) => !going.includes(g)) } as never }],
+        })
+      : await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'delete', key, revision }] });
+    if (write.status !== 'applied') throw new Error(`the device list did not take the change: ${write.status}`);
     const names = going.map((g) => g.database_name || g.database);
     if (flags['--json']) console.log(JSON.stringify({ removed: device.name, databases: names, entry_deleted: !only }));
     else {
