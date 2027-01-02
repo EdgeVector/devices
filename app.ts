@@ -146,6 +146,47 @@ async function all(db: Db, home: string): Promise<{ device: Device; revision: st
   return found.sort((a, b) => a.device.created_at_ms - b.device.created_at_ms);
 }
 
+async function byKey(db: Db, home: string, nodeKey: string): Promise<{ device: Device; revision: string } | null> {
+  const { results: [page] } = await db.read({
+    reads: [{ kind: 'key', database: home, schema: SCHEMA, key: { hash: nodeKey } }],
+  });
+  if (!page) throw new Error('no reply');
+  if (page.kind === 'error') {
+    if (page.error.code === 'not_found') return null;
+    const err = new Error(page.error.message) as Error & { code?: string };
+    err.code = page.error.code;
+    throw err;
+  }
+  if (page.kind !== 'records') throw new Error('expected a page of records');
+  const row = page.records[0];
+  return row ? { device: row.record as unknown as Device, revision: row.revision } : null;
+}
+
+const ROLE_RANK: { [role: string]: number } = { read: 1, submit: 2, write: 3 };
+const roleRank = (role: string) => ROLE_RANK[role] ?? 0;
+const strongerRole = (a: string, b: string) => (roleRank(b) > roleRank(a) ? b : a);
+function strongestRole(first: string, ...rest: string[]): string {
+  let best = first;
+  for (const role of rest) best = strongerRole(best, role);
+  return best;
+}
+function roleCovers(actual: string, required: string): boolean {
+  if (actual === required) return true;
+  const ar = roleRank(actual);
+  const rr = roleRank(required);
+  return ar > 0 && rr > 0 && ar >= rr;
+}
+
+function confirmable<T extends { until_ms: number; renew_until_ms?: number | null }>(member: T | undefined, now: number): member is T {
+  if (!member) return false;
+  return member.renew_until_ms == null ? member.until_ms - TRIAL_MARGIN > now : member.renew_until_ms > now;
+}
+
+function isWriteConflict(error: unknown): boolean {
+  const code = (error as { code?: string })?.code;
+  return code === 'conflict' || code === 'cas_conflict';
+}
+
 /* On trial: added with --trial-minutes and not confirmed yet. */
 const onTrial = (device: Device) => device.grants.length > 0 && device.grants.every((g) => g.renew_until_ms === 0);
 /* Unconfirmed: at least one grant is still on trial (including after a partial confirm). */
@@ -157,7 +198,7 @@ async function sweep(db: Db, home: string, rows: { device: Device; revision: str
   const kept: typeof rows = [];
   for (const row of rows) {
     const { device, revision } = row;
-    if (!onTrial(device) || Date.now() - device.created_at_ms <= MAX_TRIAL_MINUTES * MINUTE) {
+    if (!needsConfirm(device) || Date.now() - device.created_at_ms <= MAX_TRIAL_MINUTES * MINUTE) {
       kept.push(row);
       continue;
     }
@@ -165,15 +206,28 @@ async function sweep(db: Db, home: string, rows: { device: Device; revision: str
     try {
       const grants = await Promise.all(device.grants.map(async (grant) => {
         const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
-        const until = members.find((m) => m.signer === device.node_key)?.renew_until_ms ?? 0;
-        return { ...grant, renew_until_ms: until > Date.now() ? until : 0 };
+        const member = members.find((m) => m.signer === device.node_key);
+        const now = Date.now();
+        const liveRenew = member?.renew_until_ms != null && member.renew_until_ms > now ? member.renew_until_ms : 0;
+        const renew_until_ms = liveRenew > 0 ? liveRenew : (grant.renew_until_ms > 0 ? grant.renew_until_ms : 0);
+        const role = liveRenew > 0 && member ? strongerRole(grant.role, member.role) : grant.role;
+        return { ...grant, role, renew_until_ms };
       }));
       const next: Device = { ...device, grants };
       if (onTrial(next)) {
-        await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'delete', key, revision }] });
+        const write = await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'delete', key, revision }] });
+        if (write.status !== 'applied') kept.push(row);
       } else {
-        kept.push({ device: next, revision });
-        await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'replace', key, revision, record: next as never }] });
+        const changed = grants.some(
+          (g, i) => g.renew_until_ms !== device.grants[i].renew_until_ms || g.role !== device.grants[i].role,
+        );
+        if (changed) {
+          const write = await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'replace', key, revision, record: next as never }] });
+          if (write.status === 'applied') kept.push({ device: next, revision: write.revisions[0] ?? revision });
+          else kept.push(row);
+        } else {
+          kept.push(row);
+        }
       }
     } catch {
       /* another command changed the entry, or a database cannot be asked now; the next one looks again */
@@ -334,58 +388,191 @@ async function main() {
 
   /* The app that asked for the device saw it arrive: what was a trial is renewed from now on. */
   if (command === 'confirm') {
-    const { device, revision } = await named(db, home, rest[0]);
-    const requested_until_ms = Date.now() + renewDays(flags) * DAY;
-    const plan: { index: number; grant: Grant; live_renew: number; target_until_ms: number }[] = [];
-    for (let i = 0; i < device.grants.length; i += 1) {
-      const grant = device.grants[i];
-      const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
-      const member = members.find((m) => m.signer === device.node_key);
-      const live_renew = member?.renew_until_ms ?? 0;
-      const now = Date.now();
-      if (!member || (live_renew <= now && member.until_ms - TRIAL_MARGIN <= now)) {
-        throw new Refusal(`the access of ${device.name} has ended; add the device again`);
-      }
-      const target_until_ms = Math.max(requested_until_ms, grant.renew_until_ms, live_renew);
-      plan.push({ index: i, grant, live_renew, target_until_ms });
+    const { device } = await named(db, home, rest[0]);
+    const days = renewDays(flags);
+    if (device.grants.length === 0) {
+      throw new Refusal(`the access of ${device.name} has ended; add the device again`);
     }
-    const updatedGrants = [...device.grants];
-    let changed = false;
+    let committed: Device | null = null;
     try {
-      for (const { index, grant, live_renew, target_until_ms } of plan) {
-        if (live_renew < target_until_ms) {
+      const targetDbs: string[] = [];
+      const prechecked = new Map<string, {
+        initialRenew: number;
+        initialRole: string;
+        preRenew: number;
+        preUntil: number;
+        preRole: string;
+      }>();
+      for (const grant of device.grants) {
+        const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
+        const member = members.find((m) => m.signer === device.node_key);
+        const now = Date.now();
+        if (!confirmable(member, now)) {
+          throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        }
+        const prev = prechecked.get(grant.database);
+        if (!prev) targetDbs.push(grant.database);
+        prechecked.set(grant.database, {
+          initialRenew: prev ? Math.max(prev.initialRenew, grant.renew_until_ms) : grant.renew_until_ms,
+          initialRole: prev ? strongerRole(prev.initialRole, grant.role) : grant.role,
+          preRenew: prev ? Math.max(prev.preRenew, member.renew_until_ms ?? 0) : (member.renew_until_ms ?? 0),
+          preUntil: prev ? Math.max(prev.preUntil, member.until_ms) : member.until_ms,
+          preRole: prev ? strongerRole(prev.preRole, member.role) : member.role,
+        });
+      }
+
+      const required = new Map<string, { until_ms: number; role: string }>();
+      for (const database of targetDbs) {
+        const pre = prechecked.get(database)!;
+        const latest = await byKey(db, home, device.node_key);
+        if (!latest) throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        const homeGrants = latest.device.grants.filter((g) => g.database === database);
+        if (homeGrants.length === 0) {
+          throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        }
+        const homeRenew = Math.max(...homeGrants.map((g) => g.renew_until_ms));
+        const homeRole = homeGrants.reduce((best, g) => strongerRole(best, g.role), homeGrants[0].role);
+
+        const { members } = await db.databasesGrantsAction({ action: 'grants', database });
+        const member = members.find((m) => m.signer === device.node_key);
+        const now = Date.now();
+        if (!confirmable(member, now)) {
+          throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        }
+        const requested_until_ms = now + days * DAY;
+        const target_until_ms = Math.max(
+          requested_until_ms,
+          pre.initialRenew,
+          homeRenew,
+          pre.preRenew,
+          pre.preUntil,
+          member.renew_until_ms ?? 0,
+          member.until_ms,
+        );
+        const target_role = strongestRole(
+          pre.initialRole,
+          homeRole,
+          pre.preRole,
+          member.role,
+        );
+        required.set(database, { until_ms: target_until_ms, role: target_role });
+        if ((member.renew_until_ms ?? 0) < target_until_ms || !roleCovers(member.role, target_role)) {
           await db.databasesGrantAction({
             action: 'grant',
-            database: grant.database,
+            database,
             grantee: device.node_key,
-            role: grant.role,
+            role: target_role,
             renew_until_ms: target_until_ms,
           });
         }
-        if (updatedGrants[index].renew_until_ms !== target_until_ms) {
-          updatedGrants[index] = { ...grant, renew_until_ms: target_until_ms };
-          changed = true;
+      }
+
+      for (let attempt = 0; attempt <= 3; attempt += 1) {
+        const latest = await byKey(db, home, device.node_key);
+        if (!latest) throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        for (const database of targetDbs) {
+          if (!latest.device.grants.some((g) => g.database === database)) {
+            throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+          }
+        }
+        const uniqueDbs = [...new Set(latest.device.grants.map((g) => g.database))];
+        const observed = new Map<string, { role: string; until_ms: number; renew_until_ms?: number } | undefined>();
+        for (const database of uniqueDbs) {
+          const { members } = await db.databasesGrantsAction({ action: 'grants', database });
+          observed.set(database, members.find((m) => m.signer === device.node_key));
+        }
+        const now = Date.now();
+        for (const database of targetDbs) {
+          const member = observed.get(database);
+          const req = required.get(database)!;
+          if (!member || member.renew_until_ms == null || member.renew_until_ms <= now) {
+            throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+          }
+          if (member.renew_until_ms < req.until_ms || !roleCovers(member.role, req.role)) {
+            throw new Error(`concurrent grant change shortened access on ${database}`);
+          }
+        }
+        const mergedGrants = latest.device.grants.map((grant) => {
+          const member = observed.get(grant.database);
+          if (member && member.renew_until_ms != null && member.renew_until_ms > now) {
+            return {
+              ...grant,
+              renew_until_ms: member.renew_until_ms,
+              role: strongerRole(grant.role, member.role),
+            };
+          }
+          return grant;
+        });
+        const next: Device = { ...latest.device, grants: mergedGrants };
+        try {
+          const write = await db.write({
+            database: home,
+            mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision: latest.revision, record: next as never }],
+          });
+          if (write.status !== 'applied') throw new Error(`the device list did not take the change: ${write.status}`);
+          committed = next;
+          break;
+        } catch (writeError) {
+          if (isWriteConflict(writeError) && attempt < 3) continue;
+          throw writeError;
         }
       }
     } catch (error) {
-      if (changed) {
-        const partial: Device = { ...device, grants: updatedGrants };
-        await db.write({
-          database: home,
-          mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision, record: partial as never }],
-        }).catch(() => {});
+      try {
+        for (let attempt = 0; attempt <= 3; attempt += 1) {
+          const current = await byKey(db, home, device.node_key);
+          if (!current) break;
+          const now = Date.now();
+          const reconciled: Grant[] = [];
+          for (const grant of current.device.grants) {
+            try {
+              const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
+              const member = members.find((m) => m.signer === device.node_key);
+              /* remove_member sets renew_until_ms <= now; record only active renewals (> now). */
+              if (member && member.renew_until_ms != null && member.renew_until_ms > now) {
+                reconciled.push({
+                  ...grant,
+                  renew_until_ms: member.renew_until_ms,
+                  role: strongerRole(grant.role, member.role),
+                });
+              } else {
+                reconciled.push(grant);
+              }
+            } catch {
+              reconciled.push(grant);
+            }
+          }
+          const differs = reconciled.some(
+            (g, i) => g.renew_until_ms !== current.device.grants[i].renew_until_ms || g.role !== current.device.grants[i].role,
+          );
+          if (!differs) break;
+          try {
+            const write = await db.write({
+              database: home,
+              mutations: [{
+                schema: SCHEMA,
+                op: 'replace',
+                key: { hash: device.node_key },
+                revision: current.revision,
+                record: { ...current.device, grants: reconciled } as never,
+              }],
+            });
+            if (write.status === 'applied') break;
+            break;
+          } catch (writeError) {
+            if (isWriteConflict(writeError) && attempt < 3) continue;
+            break;
+          }
+        }
+      } catch {
+        /* never mask the original error */
       }
       throw error;
     }
-    const next: Device = { ...device, grants: updatedGrants };
-    const write = await db.write({
-      database: home,
-      mutations: [{ schema: SCHEMA, op: 'replace', key: { hash: device.node_key }, revision, record: next as never }],
-    });
-    if (write.status !== 'applied') throw new Error(`the device list did not take the change: ${write.status}`);
-    const renew_until_ms = updatedGrants[0]?.renew_until_ms ?? requested_until_ms;
-    if (flags['--json']) console.log(JSON.stringify({ device: next, renew_until_ms }));
-    else console.log(`${device.name} is connected. Its access is renewed until ${new Date(renew_until_ms).toISOString()}.`);
+    if (!committed) throw new Error('the device list did not take the change');
+    const renew_until_ms = Math.min(...committed.grants.map((g) => g.renew_until_ms));
+    if (flags['--json']) console.log(JSON.stringify({ device: committed, renew_until_ms }));
+    else console.log(`${committed.name} is connected. Its access is renewed until ${new Date(renew_until_ms).toISOString()}.`);
     return;
   }
 
