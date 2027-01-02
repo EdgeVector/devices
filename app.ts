@@ -396,6 +396,7 @@ async function main() {
       throw new Refusal(`the access of ${device.name} has ended; add the device again`);
     }
     let committed: Device | null = null;
+    const required = new Map<string, { until_ms: number; role: string }>();
     try {
       const targetDbs: string[] = [];
       const prechecked = new Map<string, {
@@ -423,7 +424,6 @@ async function main() {
         });
       }
 
-      const required = new Map<string, { until_ms: number; role: string }>();
       for (const database of targetDbs) {
         const pre = prechecked.get(database)!;
         const latest = await byKey(db, home, device.node_key);
@@ -457,7 +457,13 @@ async function main() {
           pre.preRole,
           member.role,
         );
-        required.set(database, { until_ms: target_until_ms, role: target_role });
+        const existing_renew_ms = Math.ceil(Math.max(
+          pre.initialRenew,
+          homeRenew,
+          pre.preRenew,
+          member.renew_until_ms ?? 0,
+        ));
+        required.set(database, { until_ms: existing_renew_ms, role: target_role });
         await db.databasesGrantAction({
           action: 'grant',
           database,
@@ -465,39 +471,78 @@ async function main() {
           role: target_role,
           renew_until_ms: target_until_ms,
         });
+        required.set(database, { until_ms: target_until_ms, role: target_role });
       }
 
       for (let attempt = 0; attempt <= 3; attempt += 1) {
         const latest = await byKey(db, home, device.node_key);
         if (!latest) throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        const uniqueDbs = [...new Set(latest.device.grants.map((g) => g.database))];
+        if (uniqueDbs.length === 0) {
+          throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+        }
+        let pendingError: Error | null = null;
         for (const database of targetDbs) {
           if (!latest.device.grants.some((g) => g.database === database)) {
-            throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+            pendingError = new Refusal(`the access of ${device.name} has ended; add the device again`);
+            break;
           }
         }
-        const uniqueDbs = [...new Set(latest.device.grants.map((g) => g.database))];
         const observed = new Map<string, { role: string; until_ms: number; renew_until_ms?: number } | undefined>();
         for (const database of uniqueDbs) {
           const { members } = await db.databasesGrantsAction({ action: 'grants', database });
           observed.set(database, members.find((m) => m.signer === device.node_key));
         }
         const now = Date.now();
-        for (const database of targetDbs) {
+        let healed = false;
+        for (const database of uniqueDbs) {
+          const homeGrants = latest.device.grants.filter((g) => g.database === database);
+          const homeRenew = Math.max(...homeGrants.map((g) => g.renew_until_ms));
+          const homeRole = homeGrants.reduce((best, g) => strongerRole(best, g.role), homeGrants[0].role);
           const member = observed.get(database);
-          const req = required.get(database)!;
+          const req = required.get(database);
           if (!member || member.renew_until_ms == null || member.renew_until_ms <= now) {
-            throw new Refusal(`the access of ${device.name} has ended; add the device again`);
+            const err = !confirmable(member, now)
+              ? new Refusal(`the access of ${device.name} has ended; add the device again`)
+              : new Error(`concurrent grant change left unconfirmed access on ${device.name}; run confirm again`);
+            if (!pendingError || (!(pendingError instanceof Refusal) && err instanceof Refusal)) {
+              pendingError = err;
+            }
+            continue;
           }
-          if (member.renew_until_ms < req.until_ms || !roleCovers(member.role, req.role)) {
-            throw new Error(`concurrent grant change shortened access on ${database}`);
+          const floorUntil = Math.ceil(Math.max(req?.until_ms ?? 0, homeRenew));
+          const floorRole = strongestRole(homeRole, member.role, ...(req ? [req.role] : []));
+          if (
+            member.renew_until_ms < floorUntil ||
+            !roleCovers(member.role, floorRole) ||
+            (req != null && !roleCovers(req.role, floorRole))
+          ) {
+            if (attempt < 3) {
+              const healUntil = Math.ceil(Math.max(floorUntil, member.renew_until_ms, member.until_ms));
+              const healRole = strongerRole(floorRole, member.role);
+              await db.databasesGrantAction({
+                action: 'grant',
+                database,
+                grantee: device.node_key,
+                role: healRole,
+                renew_until_ms: healUntil,
+              });
+              required.set(database, { until_ms: healUntil, role: healRole });
+              healed = true;
+            } else if (!pendingError) {
+              pendingError = new Error(`concurrent grant change shortened access on ${database}`);
+            }
           }
         }
+        if (pendingError) throw pendingError;
+        if (healed) continue;
+
         const mergedGrants = latest.device.grants.map((grant) => {
           const member = observed.get(grant.database);
           if (member && member.renew_until_ms != null && member.renew_until_ms > now) {
             return {
               ...grant,
-              renew_until_ms: Math.max(grant.renew_until_ms, member.renew_until_ms),
+              renew_until_ms: Math.ceil(Math.max(grant.renew_until_ms, member.renew_until_ms)),
               role: strongerRole(grant.role, member.role),
             };
           }
@@ -525,26 +570,64 @@ async function main() {
         for (let attempt = 0; attempt <= 3; attempt += 1) {
           const current = await byKey(db, home, device.node_key);
           if (!current) break;
-          const now = Date.now();
-          const reconciled: Grant[] = [];
-          for (const grant of current.device.grants) {
+          const uniqueDbs = [...new Set(current.device.grants.map((g) => g.database))];
+          const observed = new Map<string, {
+            ok: boolean;
+            member?: { role: string; until_ms: number; renew_until_ms?: number };
+            now: number;
+          }>();
+          for (const database of uniqueDbs) {
             try {
-              const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
-              const member = members.find((m) => m.signer === device.node_key);
-              /* remove_member sets renew_until_ms <= now; record only active renewals (> now). */
-              if (member && member.renew_until_ms != null && member.renew_until_ms > now) {
-                reconciled.push({
-                  ...grant,
-                  renew_until_ms: Math.max(grant.renew_until_ms, member.renew_until_ms),
-                  role: strongerRole(grant.role, member.role),
-                });
-              } else {
-                reconciled.push(grant);
+              const { members } = await db.databasesGrantsAction({ action: 'grants', database });
+              let member = members.find((m) => m.signer === device.node_key);
+              let readNow = Date.now();
+              const req = required.get(database);
+              if (req && member && member.renew_until_ms != null && member.renew_until_ms > readNow) {
+                const homeGrants = current.device.grants.filter((g) => g.database === database);
+                const homeRenew = Math.max(...homeGrants.map((g) => g.renew_until_ms));
+                const homeRole = homeGrants.reduce((best, g) => strongerRole(best, g.role), homeGrants[0].role);
+                const floorUntil = Math.ceil(Math.max(req.until_ms, homeRenew));
+                const floorRole = strongestRole(req.role, homeRole, member.role);
+                if (
+                  member.renew_until_ms < floorUntil ||
+                  !roleCovers(member.role, floorRole) ||
+                  !roleCovers(req.role, floorRole)
+                ) {
+                  try {
+                    const healUntil = Math.ceil(Math.max(floorUntil, member.renew_until_ms, member.until_ms));
+                    await db.databasesGrantAction({
+                      action: 'grant',
+                      database,
+                      grantee: device.node_key,
+                      role: floorRole,
+                      renew_until_ms: healUntil,
+                    });
+                    required.set(database, { until_ms: healUntil, role: floorRole });
+                    const refreshed = await db.databasesGrantsAction({ action: 'grants', database });
+                    member = refreshed.members.find((m) => m.signer === device.node_key);
+                    readNow = Date.now();
+                  } catch {
+                    /* best-effort chain floor heal; still reconcile observed state below */
+                  }
+                }
               }
+              observed.set(database, { ok: true, member, now: readNow });
             } catch {
-              reconciled.push(grant);
+              observed.set(database, { ok: false, now: Date.now() });
             }
           }
+          const reconciled: Grant[] = current.device.grants.map((grant) => {
+            const obs = observed.get(grant.database);
+            /* remove_member sets renew_until_ms <= now; record only active renewals (> now). */
+            if (obs?.ok && obs.member && obs.member.renew_until_ms != null && obs.member.renew_until_ms > obs.now) {
+              return {
+                ...grant,
+                renew_until_ms: Math.ceil(Math.max(grant.renew_until_ms, obs.member.renew_until_ms)),
+                role: strongerRole(grant.role, obs.member.role),
+              };
+            }
+            return grant;
+          });
           const differs = reconciled.some(
             (g, i) => g.renew_until_ms !== current.device.grants[i].renew_until_ms || g.role !== current.device.grants[i].role,
           );
