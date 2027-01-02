@@ -204,17 +204,19 @@ async function sweep(db: Db, home: string, rows: { device: Device; revision: str
     }
     const key = { hash: device.node_key };
     try {
+      let anyInForce = false;
       const grants = await Promise.all(device.grants.map(async (grant) => {
         const { members } = await db.databasesGrantsAction({ action: 'grants', database: grant.database });
         const member = members.find((m) => m.signer === device.node_key);
         const now = Date.now();
+        if (member && member.until_ms > now) anyInForce = true;
         const liveRenew = member?.renew_until_ms != null && member.renew_until_ms > now ? member.renew_until_ms : 0;
-        const renew_until_ms = liveRenew > 0 ? liveRenew : (grant.renew_until_ms > 0 ? grant.renew_until_ms : 0);
-        const role = liveRenew > 0 && member ? strongerRole(grant.role, member.role) : grant.role;
+        const renew_until_ms = Math.max(0, grant.renew_until_ms, liveRenew);
+        const role = member && (liveRenew > 0 || member.until_ms > now) ? strongerRole(grant.role, member.role) : grant.role;
         return { ...grant, role, renew_until_ms };
       }));
       const next: Device = { ...device, grants };
-      if (onTrial(next)) {
+      if (onTrial(next) && !anyInForce) {
         const write = await db.write({ database: home, mutations: [{ schema: SCHEMA, op: 'delete', key, revision }] });
         if (write.status !== 'applied') kept.push(row);
       } else {
@@ -272,7 +274,7 @@ async function wanted(db: Db, specs: string[] | undefined, home: string) {
 
 async function give(db: Db, key: string, targets: { id: string; name: string | null; role: string }[], term: { renewDays: number } | { trialMinutes: number }) {
   const trial = 'trialMinutes' in term;
-  const renew_until_ms = trial ? 0 : Date.now() + term.renewDays * DAY;
+  const renew_until_ms = trial ? 0 : Math.ceil(Date.now() + term.renewDays * DAY);
   const length = trial ? { period_ms: term.trialMinutes * MINUTE } : { renew_until_ms };
   const grants: Grant[] = [];
   const links: CodeDatabase[] = [];
@@ -439,8 +441,8 @@ async function main() {
         if (!confirmable(member, now)) {
           throw new Refusal(`the access of ${device.name} has ended; add the device again`);
         }
-        const requested_until_ms = now + days * DAY;
-        const target_until_ms = Math.max(
+        const requested_until_ms = Math.ceil(now + days * DAY);
+        const target_until_ms = Math.ceil(Math.max(
           requested_until_ms,
           pre.initialRenew,
           homeRenew,
@@ -448,7 +450,7 @@ async function main() {
           pre.preUntil,
           member.renew_until_ms ?? 0,
           member.until_ms,
-        );
+        ));
         const target_role = strongestRole(
           pre.initialRole,
           homeRole,
@@ -456,15 +458,13 @@ async function main() {
           member.role,
         );
         required.set(database, { until_ms: target_until_ms, role: target_role });
-        if ((member.renew_until_ms ?? 0) < target_until_ms || !roleCovers(member.role, target_role)) {
-          await db.databasesGrantAction({
-            action: 'grant',
-            database,
-            grantee: device.node_key,
-            role: target_role,
-            renew_until_ms: target_until_ms,
-          });
-        }
+        await db.databasesGrantAction({
+          action: 'grant',
+          database,
+          grantee: device.node_key,
+          role: target_role,
+          renew_until_ms: target_until_ms,
+        });
       }
 
       for (let attempt = 0; attempt <= 3; attempt += 1) {
@@ -497,12 +497,15 @@ async function main() {
           if (member && member.renew_until_ms != null && member.renew_until_ms > now) {
             return {
               ...grant,
-              renew_until_ms: member.renew_until_ms,
+              renew_until_ms: Math.max(grant.renew_until_ms, member.renew_until_ms),
               role: strongerRole(grant.role, member.role),
             };
           }
           return grant;
         });
+        if (mergedGrants.length === 0 || mergedGrants.some((g) => g.renew_until_ms <= 0)) {
+          throw new Error(`concurrent grant change left unconfirmed access on ${device.name}; run confirm again`);
+        }
         const next: Device = { ...latest.device, grants: mergedGrants };
         try {
           const write = await db.write({
@@ -532,7 +535,7 @@ async function main() {
               if (member && member.renew_until_ms != null && member.renew_until_ms > now) {
                 reconciled.push({
                   ...grant,
-                  renew_until_ms: member.renew_until_ms,
+                  renew_until_ms: Math.max(grant.renew_until_ms, member.renew_until_ms),
                   role: strongerRole(grant.role, member.role),
                 });
               } else {
